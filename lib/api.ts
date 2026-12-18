@@ -1,8 +1,19 @@
+import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
 import { db } from "@/lib/db";
 import { checkApiRate } from "@/lib/rate-limit";
 import { parseStoredScopes, scopeGrants, type ResourceScope } from "@/lib/api-scopes";
+import {
+  looksLikeJwt,
+  OIDC_PROVIDER_ID,
+  oidcApiConfig,
+  verifyOidcAccessToken,
+  type OidcApiConfig,
+  type OidcTokenRejection,
+} from "@/lib/api-oidc";
+import { isEmailVerified } from "@/lib/oidc-link";
+import { TOKEN_PRESETS } from "@/lib/token-rules";
 
 // A pre-computed bcrypt hash of a fixed dummy string. When no token matches the
 // presented prefix we still run one bcrypt.compare against this so the failure
@@ -10,12 +21,17 @@ import { parseStoredScopes, scopeGrants, type ResourceScope } from "@/lib/api-sc
 // timing constant and avoids leaking "prefix exists" via response latency.
 const DUMMY_HASH = "$2b$10$sxF5LralJ4wtjwA8f2Vi5OEU6oR8u52rCQmM0SLzreIDJadPuJf6m";
 
+/** How the request authenticated: a personal access token, or an OIDC access token of the identity provider. */
+export type ApiAuthMethod = "pat" | "oidc_token";
+
 export type ApiPrincipal = {
-  tokenId: string;
+  /** The personal access token used; null for an OIDC access token. */
+  tokenId: string | null;
   userId: string;
   scopes: string[];
   /** Acting user's role — used to scope object access (agents see all). */
   role: string;
+  authMethod: ApiAuthMethod;
 };
 
 /** Agents (AGENT/MANAGER/ADMIN) may act org-wide; USERs are scoped to their own objects. */
@@ -24,13 +40,34 @@ export function principalIsAgent(principal: ApiPrincipal) {
   return (AGENT_RANK[principal.role] ?? 0) >= AGENT_RANK.AGENT;
 }
 
+/** The raw Bearer value of a request, or null. */
+function bearerValue(req: Request): string | null {
+  const match = (req.headers.get("authorization") ?? "").match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : null;
+}
+
+type Authentication = { principal: ApiPrincipal } | { rejected: "pat" } | { rejected: "oidc"; reason: OidcTokenRejection | "unknown_user" };
+
 /** Authenticate a request via `Authorization: Bearer <token>`. */
 export async function authenticateApi(req: Request): Promise<ApiPrincipal | null> {
-  const header = req.headers.get("authorization") ?? "";
-  const match = header.match(/^Bearer\s+(.+)$/i);
-  if (!match) return null;
-  const raw = match[1].trim();
+  const result = await authenticate(req);
+  return "principal" in result ? result.principal : null;
+}
 
+/**
+ * A JWT goes to the OIDC verifier when that is configured (lib/api-oidc.ts);
+ * everything else, and every JWT while it is off, takes the PAT path.
+ */
+async function authenticate(req: Request): Promise<Authentication> {
+  const raw = bearerValue(req);
+  if (!raw) return { rejected: "pat" };
+  const oidc = enabledOidcConfig();
+  if (oidc && looksLikeJwt(raw)) return authenticateOidc(raw, oidc);
+  const principal = await authenticatePat(raw);
+  return principal ? { principal } : { rejected: "pat" };
+}
+
+async function authenticatePat(raw: string): Promise<ApiPrincipal | null> {
   // Look up ONLY by exact prefix. A miss fails immediately — we never fall back
   // to scanning + bcrypt-comparing every active token (that turned any bad
   // token into an O(N) bcrypt DoS). To keep the timing of a prefix-miss close
@@ -61,10 +98,80 @@ export async function authenticateApi(req: Request): Promise<ApiPrincipal | null
         userId: t.userId,
         scopes: parseStoredScopes(t.scopes),
         role: user.role,
+        authMethod: "pat",
       };
     }
   }
   return null;
+}
+
+let oidcMisconfigLogged = false;
+
+/** The OIDC access-token config, or null when it is off or misconfigured (logged once). */
+function enabledOidcConfig(): OidcApiConfig | null {
+  try {
+    return oidcApiConfig();
+  } catch (err) {
+    if (!oidcMisconfigLogged) console.error(`[api] OIDC access tokens disabled: ${(err as Error).message}`);
+    oidcMisconfigLogged = true;
+    return null;
+  }
+}
+
+async function authenticateOidc(raw: string, config: OidcApiConfig): Promise<Authentication> {
+  const verified = await verifyOidcAccessToken(raw, config);
+  if ("rejected" in verified) return { rejected: "oidc", reason: verified.rejected };
+  const user = await oidcTokenUser(verified.claims, config);
+  if (!user || !user.isActive) return { rejected: "oidc", reason: "unknown_user" };
+  return {
+    principal: {
+      tokenId: null,
+      userId: user.id,
+      // The role's full rights, as a PAT of this owner could at most hold (lib/token-rules.ts).
+      scopes: [...(user.role === "ADMIN" ? TOKEN_PRESETS.admin : TOKEN_PRESETS.write)],
+      role: user.role,
+      authMethod: "oidc_token",
+    },
+  };
+}
+
+const oidcUserSelect = { id: true, isActive: true, role: true } as const;
+
+/**
+ * The existing account an OIDC access token belongs to: the one the web sign-in
+ * linked to the token's `sub`, else the account with the token's email when the
+ * IdP asserts `email_verified` and that account has no SSO identity of its own
+ * (one with an identity belongs to that identity's `sub`). Never creates one.
+ */
+async function oidcTokenUser(claims: { sub: string; email?: unknown; email_verified?: unknown }, config: OidcApiConfig) {
+  if (config.subMatchesLogin) {
+    const account = await db.account.findUnique({
+      where: { provider_providerAccountId: { provider: OIDC_PROVIDER_ID, providerAccountId: claims.sub } },
+      select: { user: { select: oidcUserSelect } },
+    });
+    if (account) return account.user;
+  }
+  const email = typeof claims.email === "string" ? claims.email.trim().toLowerCase() : "";
+  if (!email || !isEmailVerified(claims)) return null;
+  const user = await db.user.findUnique({
+    where: { email },
+    select: { ...oidcUserSelect, accounts: { where: { provider: OIDC_PROVIDER_ID }, select: { id: true }, take: 1 } },
+  });
+  if (!user || (config.subMatchesLogin && user.accounts.length)) return null;
+  return user;
+}
+
+const OIDC_REJECTION_TEXT: Record<OidcTokenRejection | "unknown_user", string> = {
+  expired: "The access token has expired.",
+  invalid: "The access token is not valid for this API.",
+  unknown_user: "The access token belongs to no active Servio account.",
+};
+
+function oidcRejection(reason: OidcTokenRejection | "unknown_user") {
+  return NextResponse.json(
+    { error: { message: OIDC_REJECTION_TEXT[reason] } },
+    { status: 401, headers: { ...corsHeaders(), "WWW-Authenticate": 'Bearer error="invalid_token"' } },
+  );
 }
 
 /** Whether the token may use an endpoint that needs `scope` (see lib/api-scopes.ts). */
@@ -158,9 +265,8 @@ export async function authenticatedPrincipal(req: Request): Promise<{ principal:
   // Throttle the Bearer entry point before doing any DB work. Key by the raw
   // token when present (so one noisy token can't exhaust the shared IP bucket),
   // else by client IP for unauthenticated/malformed requests.
-  const authz = req.headers.get("authorization") ?? "";
-  const tokenMatch = authz.match(/^Bearer\s+(.+)$/i);
-  const rateKey = tokenMatch ? `t:${tokenMatch[1].trim().slice(0, 18)}` : `ip:${clientIp(req)}`;
+  const raw = bearerValue(req);
+  const rateKey = raw ? rateKeyFor(raw) : `ip:${clientIp(req)}`;
   const limited = checkApiRate(rateKey);
   if (limited) {
     const retryAfter = Math.ceil(limited.retryAfterMs / 1000);
@@ -172,13 +278,21 @@ export async function authenticatedPrincipal(req: Request): Promise<{ principal:
     };
   }
 
-  const principal = await authenticateApi(req);
-  if (!principal) {
-    return {
-      response: apiError(401, "Missing or invalid API token. Send 'Authorization: Bearer <token>'."),
-    };
-  }
-  return { principal };
+  const result = await authenticate(req);
+  if ("principal" in result) return result;
+  if (result.rejected === "oidc") return { response: oidcRejection(result.reason) };
+  return {
+    response: apiError(401, "Missing or invalid API token. Send 'Authorization: Bearer <token>'."),
+  };
+}
+
+/**
+ * A PAT is keyed by its stored prefix. Every JWT starts with the same encoded
+ * header, so a JWT is keyed by a digest of the whole value instead.
+ */
+function rateKeyFor(raw: string): string {
+  if (looksLikeJwt(raw)) return `j:${createHash("sha256").update(raw).digest("hex").slice(0, 32)}`;
+  return `t:${raw.slice(0, 18)}`;
 }
 
 export function paginate(searchParams: URLSearchParams) {

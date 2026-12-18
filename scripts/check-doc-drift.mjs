@@ -71,7 +71,7 @@ const DOC_MAP = [
   },
   {
     label: 'Public REST API (v1)',
-    code: ['app/api/v1/', 'lib/api.ts', 'lib/api-scopes.ts', 'lib/token-rules.ts', 'lib/health-rules.ts'],
+    code: ['app/api/v1/', 'lib/api.ts', 'lib/api-oidc.ts', 'lib/api-scopes.ts', 'lib/token-rules.ts', 'lib/health-rules.ts'],
     docs: ['docs/rest-api.md'],
   },
   {

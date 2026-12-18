@@ -18,6 +18,9 @@ export const TOKEN_PRESETS = {
 export const TOKEN_PRESET_VALUES = ["read", "write", "admin", "custom"] as const;
 export type TokenPreset = (typeof TOKEN_PRESET_VALUES)[number];
 
+/** Every personal access token starts with this, which tells it apart from an OIDC access token (a JWT). */
+export const PAT_PREFIX = "servio_pat_";
+
 /** Longest lifetime an expiring token may be given. */
 export const MAX_TOKEN_LIFETIME_DAYS = 3650;
 
