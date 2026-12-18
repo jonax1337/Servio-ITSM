@@ -7,7 +7,7 @@ import bcrypt from "bcryptjs";
 import { db } from "@/lib/db";
 import { getCurrentUser, hasRole, type Role } from "@/lib/session";
 import { writeAudit } from "@/lib/audit";
-import { TOKEN_PRESET_VALUES, tokenExpiry, tokenOwnerRefusal, tokenScopes } from "@/lib/token-rules";
+import { PAT_PREFIX, TOKEN_PRESET_VALUES, tokenExpiry, tokenOwnerRefusal, tokenScopes } from "@/lib/token-rules";
 
 const createSchema = z.object({
   name: z.string().min(1, "Name is required").max(60),
@@ -58,7 +58,7 @@ export async function createApiToken(
   const refusal = tokenOwnerRefusal(owner, scopes);
   if (refusal || !owner) return { error: "Please fix the errors below.", fieldErrors: { userId: [refusal ?? ""] } };
 
-  const raw = "servio_pat_" + nanoid(32);
+  const raw = PAT_PREFIX + nanoid(32);
   const prefix = raw.slice(0, 18);
   const tokenHash = await bcrypt.hash(raw, 10);
 

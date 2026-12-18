@@ -116,6 +116,9 @@ importers:
       isomorphic-dompurify:
         specifier: ^4.10.0
         version: 4.10.0(@napi-rs/canvas@1.2.1)
+      jose:
+        specifier: ^6.2.15
+        version: 6.2.15
       ldapts:
         specifier: ^9.3.6
         version: 9.3.6

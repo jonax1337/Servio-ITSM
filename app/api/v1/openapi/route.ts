@@ -229,7 +229,12 @@ const spec = {
       bearerAuth: {
         type: "http",
         scheme: "bearer",
-        description: `Personal access token. Scopes: ${[...LEGACY_SCOPES, ...RESOURCE_SCOPES].join(", ")}.`,
+        description:
+          `Personal access token. Scopes: ${[...LEGACY_SCOPES, ...RESOURCE_SCOPES].join(", ")}.\n\n` +
+          "When the server enables it (AUTH_OIDC_API_AUDIENCE), also an OIDC access token (JWT) of the identity provider the web sign-in uses, " +
+          "e.g. obtained by a gateway through OAuth 2.0 Token Exchange. It acts as the existing account linked to its `sub` " +
+          "(or its verified email) and holds the scopes that account's role allows: `read` and `write`, plus `admin` for an ADMIN.",
+        bearerFormat: "PAT or JWT",
       },
     },
     schemas: {

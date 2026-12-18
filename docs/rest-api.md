@@ -22,6 +22,9 @@ All `/api/v1` endpoints (except the index and the OpenAPI spec) require a Bearer
 Authorization: Bearer <token>
 ```
 
+The token is a **personal access token** (below) or, when configured, an
+[OIDC access token](#oidc-access-tokens) of the identity provider the web sign-in uses.
+
 ### Creating a token
 
 Tokens are **personal access tokens** (PATs) tied to a user. Create them in the app:
@@ -68,7 +71,76 @@ token … for … with scopes …"; `meta.scopes` lists them). The rules are in
 3. Confirms the candidate with `bcrypt.compare(raw, tokenHash)`.
 4. Loads the owning user and **rejects the request if the user is missing or
    `isActive === false`** (a deactivated owner disables their tokens).
-5. Stamps `lastUsedAt` and returns the principal (`tokenId`, `userId`, `scopes`, `role`).
+5. Stamps `lastUsedAt` and returns the principal (`tokenId`, `userId`, `scopes`, `role`,
+   `authMethod: "pat"`).
+
+### OIDC access tokens
+
+Optionally the API also accepts **access tokens of the OIDC identity provider**.
+This lets a trusted gateway act on behalf of a signed-in user: it exchanges the
+user's token at the IdP for one addressed to Servio (OAuth 2.0 Token Exchange,
+RFC 8693) and calls the API as that user, with that user's permissions and
+attribution, without a PAT per user. The code is in
+[`lib/api-oidc.ts`](../lib/api-oidc.ts) (verification) and
+[`lib/api.ts`](../lib/api.ts) (account mapping).
+
+**Configuration.** Off unless `AUTH_OIDC_API_AUDIENCE` is set (see
+[configuration.md](configuration.md)):
+
+| Variable | Meaning |
+| --- | --- |
+| `AUTH_OIDC_API_AUDIENCE` | The audience a token must carry in `aud`, e.g. a client `servio-api` at the IdP |
+| `AUTH_OIDC_API_ISSUER` | The trusted issuer, exactly as the IdP writes `iss`; default `AUTH_OIDC_ISSUER` |
+
+A misconfiguration (audience without any issuer, an issuer that is no URL) is
+logged once and leaves the feature off.
+
+**Telling the two apart.** A Bearer value with three base64url segments that does
+not start with `servio_pat_` is treated as a JWT while the feature is on. Every
+other value, and every value while the feature is off, takes the PAT path
+unchanged, so a JWT is then refused like any unknown token.
+
+**Verification** (all must hold):
+
+| Check | Rule |
+| --- | --- |
+| Signature | against the issuer's JWKS, found via `<issuer>/.well-known/openid-configuration` (whose `issuer` must equal the configured one). The keys are cached and refetched when a token names an unknown `kid` |
+| Algorithm | `RS256`, `ES256` or `PS256` only; `none` and the shared-secret `HS*` are refused |
+| `iss` | equals the configured issuer exactly |
+| `aud` | contains `AUTH_OIDC_API_AUDIENCE` |
+| `exp`, `nbf`, `iat` | `exp` required; 30 s leeway; an `iat` in the future is refused |
+| `sub` | required |
+| Token type | an access token: a `typ` claim, when present, must be `Bearer` (ID and refresh tokens carry `ID`/`Refresh`); a header `typ`, when present, must be `JWT` or `at+jwt`. A token addressed only to the web sign-in's client (`AUTH_OIDC_ID`) must be marked as an access token by one of the two |
+
+**Account mapping.** The token acts as an **existing** Servio account; the API
+never creates one:
+
+1. The account the web sign-in linked to the token's `sub` (provider `oidc`). Only
+   when the API trusts the sign-in's issuer, as another issuer's `sub` means
+   someone else.
+2. Otherwise the account whose email equals the token's `email`, only when the
+   token says `email_verified: true` and the account has no SSO identity of its
+   own (such an account belongs to that identity's `sub`).
+
+No account, or a deactivated one, is a `401`.
+
+**Rights.** The request runs with the account's role, through the same checks as
+any other API request (actor scoping below, DB-truth role checks of the console
+actions). An OIDC token holds every scope a PAT of that account could hold at
+most: `read` and `write`, plus `admin` for an ADMIN. PAT scopes are a property of
+the stored token; an OIDC token has no such record, so its rights are the role's.
+
+**Attribution.** Changes are recorded as made by that account, like any API
+request. The principal carries `authMethod: "oidc_token"` and `tokenId: null`.
+
+**Errors.** A refused OIDC token gets `401` with
+`WWW-Authenticate: Bearer error="invalid_token"` and one short message: expired,
+not valid for this API, or no active Servio account. Details stay in the server
+log.
+
+```bash
+curl -H "Authorization: Bearer $ACCESS_TOKEN" https://servio.example.com/api/v1/tickets
+```
 
 ### Scopes
 
@@ -209,7 +281,7 @@ only for validation failures:
 | `201` | Resource created (`POST`) |
 | `204` | `OPTIONS` preflight |
 | `400` | Malformed JSON body (`POST` / `PATCH`) |
-| `401` | Missing or invalid token |
+| `401` | Missing or invalid token (a refused [OIDC access token](#oidc-access-tokens) also gets `WWW-Authenticate: Bearer error="invalid_token"`) |
 | `403` | Token lacks the required scope (`details.required_scope` names it), or is a non-agent hitting an agent-only resource (`/assets`, `/services`) |
 | `404` | Resource not found (or hidden from a non-agent); a non-numeric ticket id is also `404` |
 | `409` | A closed or cancelled ticket refusing a new file; illegal ticket status transition, a merged ticket (only `CANCELLED` is allowed), or a request awaiting approval (only cancelling is allowed) |
@@ -221,7 +293,8 @@ only for validation failures:
 
 The API is rate-limited per token (falling back to client IP) with an in-memory
 sliding window ([`lib/rate-limit.ts`](../lib/rate-limit.ts)). The key is the first 18
-characters of the presented token, or the client IP (`X-Forwarded-For`, then
+characters of the presented token (for an OIDC access token, whose first characters
+are the same for every token, a SHA-256 digest of the whole token), or the client IP (`X-Forwarded-For`, then
 `X-Real-IP`) when no Bearer header is sent; it is checked before the token is
 verified, on every guarded route (not on `/` or `/openapi`). The default is `120`
 requests per `60000` ms. A `429` carries `Retry-After` (seconds) and the body
